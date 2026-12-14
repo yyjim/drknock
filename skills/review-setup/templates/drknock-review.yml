@@ -1,0 +1,32 @@
+name: DrKnock Review
+
+on:
+  pull_request:
+    types: [opened, ready_for_review, labeled, review_requested]
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  review:
+    uses: yyjim/drknock/.github/workflows/drknock-review.yml@main
+    with:
+      review_on_open: {{REVIEW_ON_OPEN}}
+      dry_run: {{DRY_RUN}}
+    secrets: &drknock-secrets
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      DRKNOCK_APP_CLIENT_ID: ${{ secrets.DRKNOCK_APP_CLIENT_ID }}
+      DRKNOCK_APP_PRIVATE_KEY: ${{ secrets.DRKNOCK_APP_PRIVATE_KEY }}
+
+  fix:
+    uses: yyjim/drknock/.github/workflows/drknock-fix.yml@main
+    with:
+      dry_run: {{DRY_RUN}}
+    secrets: *drknock-secrets

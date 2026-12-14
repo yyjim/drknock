@@ -1,0 +1,135 @@
+name: DrKnock Refine Rules
+
+on:
+  workflow_call:
+    inputs:
+      model:
+        description: "The Claude model that classifies the review threads and writes the rules."
+        type: string
+        default: claude-opus-5-5
+      days:
+        description: "The period of closed PRs to read, in days."
+        type: number
+        default: 30
+      dry_run:
+        description: "Write the candidate rules to the job summary. Open no PR."
+        type: boolean
+        default: false
+      debug_full_output:
+        description: "Show the full Claude transcript in the job log. It can include review comments, so use it only in test repos."
+        type: boolean
+        default: false
+      drknock_ref:
+        description: "Branch, tag, or SHA of yyjim/drknock that provides the plugin."
+        type: string
+        default: main
+      runs_on:
+        description: 'Runner labels as JSON, for example "ubuntu-latest" or ["self-hosted", "macOS"].'
+        type: string
+        default: '"ubuntu-latest"'
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        description: "A Claude subscription token from `claude setup-token`. Set this or ANTHROPIC_API_KEY."
+        required: false
+      ANTHROPIC_API_KEY:
+        description: "An Anthropic API key. Set this or CLAUDE_CODE_OAUTH_TOKEN."
+        required: false
+      DRKNOCK_APP_CLIENT_ID:
+        description: "Optional. The client ID of a GitHub App. With the App, the rules PR comes from the App. Without it, the repo must allow GitHub Actions to create pull requests."
+        required: false
+      DRKNOCK_APP_PRIVATE_KEY:
+        description: "Optional. The private key of the GitHub App."
+        required: false
+
+jobs:
+  refine-rules:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 60
+    concurrency:
+      group: drknock-refine-rules-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      HAS_APP: ${{ secrets.DRKNOCK_APP_CLIENT_ID != '' }}
+    steps:
+      - name: Check the Claude credential
+        env:
+          HAS_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' || secrets.ANTHROPIC_API_KEY != '' }}
+        run: |
+          if [ "$HAS_CLAUDE" != true ]; then
+            echo "::error::Set the CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY secret."
+            exit 1
+          fi
+
+      - name: Generate app token
+        id: app-token
+        if: env.HAS_APP == 'true'
+        uses: actions/create-github-app-token@v3.3.0
+        with:
+          client-id: ${{ secrets.DRKNOCK_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DRKNOCK_APP_PRIVATE_KEY }}
+
+      - name: Checkout repo
+        uses: actions/checkout@v7.0.1
+        with:
+          token: ${{ steps.app-token.outputs.token || github.token }}
+          fetch-depth: 0
+
+      - name: Read bot user
+        id: bot
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          SLUG: ${{ steps.app-token.outputs.app-slug || 'github-actions' }}
+        run: |
+          echo "name=${SLUG}[bot]" >> "$GITHUB_OUTPUT"
+          echo "id=$(gh api "/users/${SLUG}%5Bbot%5D" --jq .id)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout DrKnock
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: yyjim/drknock
+          ref: ${{ inputs.drknock_ref }}
+          path: .drknock
+
+      - name: Refine rules
+        id: refine
+        uses: anthropics/claude-code-action@v1.0.263
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ steps.app-token.outputs.token || github.token }}
+          bot_id: ${{ steps.bot.outputs.id }}
+          bot_name: ${{ steps.bot.outputs.name }}
+          show_full_output: ${{ inputs.debug_full_output }}
+          plugin_marketplaces: ./.drknock
+          plugins: drknock@drknock
+          prompt: >-
+            /drknock:refine-rules --days ${{ inputs.days }}
+            ${{ inputs.dry_run && '--dry-run' || '' }}
+            --exit-file ${{ runner.temp }}/drknock-refine-rules-exit.json
+          claude_args: >-
+            --model ${{ inputs.model }}
+            --permission-mode dontAsk
+            --allowedTools "Bash,Read,Write,Edit,Grep,Glob,Agent"
+            --add-dir ${{ runner.temp }}
+
+      - name: Add cost
+        if: always() && steps.refine.outputs.execution_file != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          EXECUTION_FILE: ${{ steps.refine.outputs.execution_file }}
+          DRY_RUN: ${{ inputs.dry_run && 'true' || '' }}
+        run: ruby .drknock/skills/refine-rules/scripts/open_pr.rb --cost "$EXECUTION_FILE" ${DRY_RUN:+--dry-run}
+
+      - name: Check the result
+        if: always()
+        env:
+          EXIT_FILE: ${{ runner.temp }}/drknock-refine-rules-exit.json
+        run: |
+          ruby -rjson -e '
+            record = JSON.parse(File.read(ARGV[0])) rescue { "status" => "error", "message" => "The run ended without an exit result." }
+            File.write(ENV["GITHUB_STEP_SUMMARY"], "refine-rules exit: #{record["status"]}. #{record["message"]}\n", mode: "a")
+            puts "refine-rules exit: #{record["status"]}. #{record["message"]}"
+            exit(record["status"] == "error" ? 1 : 0)
+          ' "$EXIT_FILE"

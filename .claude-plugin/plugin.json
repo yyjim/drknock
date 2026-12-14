@@ -1,0 +1,12 @@
+{
+  "name": "drknock",
+  "description": "AI code review for branches and pull requests. Triages each PR by size and risk, reviews the code, fixes the findings and the PR review comments, verifies the changes, and refines the review rules from PR discussions. Runs locally in Claude Code or in GitHub Actions.",
+  "version": "0.2.1",
+  "author": {
+    "name": "yyjim"
+  },
+  "homepage": "https://github.com/yyjim/drknock",
+  "repository": "https://github.com/yyjim/drknock",
+  "license": "MIT",
+  "keywords": ["code-review", "review", "triage", "github-actions"]
+}

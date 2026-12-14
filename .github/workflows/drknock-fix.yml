@@ -1,0 +1,185 @@
+name: DrKnock Fix
+
+on:
+  workflow_call:
+    inputs:
+      model:
+        description: "The Claude model that addresses the comments."
+        type: string
+        default: claude-opus-5-5
+      dry_run:
+        description: "Push nothing and post nothing. The fix runs only on the runner, and the job log shows it."
+        type: boolean
+        default: false
+      debug_full_output:
+        description: "Show the full Claude transcript in the job log. It can include code and comments, so use it only in test repos."
+        type: boolean
+        default: false
+      allowed_bots:
+        description: 'Comma-separated bot names that may start a run, for example "dependabot". Use "*" for all bots. Empty blocks all bots.'
+        type: string
+        default: ""
+      drknock_ref:
+        description: "Branch, tag, or SHA of yyjim/drknock that provides the plugin."
+        type: string
+        default: main
+      runs_on:
+        description: 'Runner labels as JSON, for example "ubuntu-latest" or ["self-hosted", "macOS"].'
+        type: string
+        default: '"ubuntu-latest"'
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        description: "A Claude subscription token from `claude setup-token`. Set this or ANTHROPIC_API_KEY."
+        required: false
+      ANTHROPIC_API_KEY:
+        description: "An Anthropic API key. Set this or CLAUDE_CODE_OAUTH_TOKEN."
+        required: false
+      DRKNOCK_APP_CLIENT_ID:
+        description: "Optional. The client ID of a GitHub App. With the App, DrKnock posts and pushes as the App, and its pushes start the other workflows."
+        required: false
+      DRKNOCK_APP_PRIVATE_KEY:
+        description: "Optional. The private key of the GitHub App."
+        required: false
+
+jobs:
+  fix:
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.action == 'labeled' && github.event.label.name == 'drknock-fix') ||
+      ((github.event_name == 'pull_request_review_comment' ||
+        (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)) &&
+       startsWith(github.event.comment.body, '/drknock fix') &&
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 30
+    concurrency:
+      group: drknock-fix-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: false
+    env:
+      PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+      COMMENT_ID: ${{ github.event.comment.id }}
+      COMMENT_API: ${{ github.event_name == 'pull_request_review_comment' && 'pulls' || 'issues' }}
+      HAS_APP: ${{ secrets.DRKNOCK_APP_CLIENT_ID != '' }}
+      PLUGIN: .drknock/skills
+
+    steps:
+      - name: Check the Claude credential
+        env:
+          HAS_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' || secrets.ANTHROPIC_API_KEY != '' }}
+        run: |
+          if [ "$HAS_CLAUDE" != true ]; then
+            echo "::error::Set the CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY secret."
+            exit 1
+          fi
+
+      - name: Generate app token
+        id: app-token
+        if: env.HAS_APP == 'true'
+        uses: actions/create-github-app-token@v3.3.0
+        with:
+          client-id: ${{ secrets.DRKNOCK_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DRKNOCK_APP_PRIVATE_KEY }}
+
+      - name: Acknowledge the comment
+        if: env.COMMENT_ID != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/$COMMENT_API/comments/$COMMENT_ID/reactions" -f content=eyes
+
+      - name: Acknowledge the label
+        if: github.event.action == 'labeled'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/reactions" -f content=eyes
+
+      - name: Read PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+        run: >-
+          gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json headRefName,isCrossRepository
+          --jq '"branch=\(.headRefName)\nfork=\(.isCrossRepository)"' >> "$GITHUB_OUTPUT"
+
+      - name: Reject fork PR
+        if: steps.pr.outputs.fork == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+        run: >-
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY"
+          --body "DrKnock cannot push to a fork. Address the comments locally with /drknock:address-comments."
+
+      - name: Checkout PR branch
+        if: steps.pr.outputs.fork == 'false'
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ steps.pr.outputs.branch }}
+          token: ${{ steps.app-token.outputs.token || github.token }}
+          fetch-depth: 0
+
+      - name: Read bot user
+        id: bot
+        if: steps.pr.outputs.fork == 'false'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          SLUG: ${{ steps.app-token.outputs.app-slug || 'github-actions' }}
+        run: |
+          echo "name=${SLUG}[bot]" >> "$GITHUB_OUTPUT"
+          echo "id=$(gh api "/users/${SLUG}%5Bbot%5D" --jq .id)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout DrKnock
+        if: steps.pr.outputs.fork == 'false'
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: yyjim/drknock
+          ref: ${{ inputs.drknock_ref }}
+          path: .drknock
+
+      - name: Address comments
+        id: address
+        if: steps.pr.outputs.fork == 'false'
+        uses: anthropics/claude-code-action@v1.0.263
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ steps.app-token.outputs.token || github.token }}
+          bot_id: ${{ steps.bot.outputs.id }}
+          bot_name: ${{ steps.bot.outputs.name }}
+          show_full_output: ${{ inputs.debug_full_output }}
+          allowed_bots: ${{ inputs.allowed_bots }}
+          plugin_marketplaces: ./.drknock
+          plugins: drknock@drknock
+          prompt: >-
+            /drknock:address-comments ${{ env.PR_NUMBER }}
+            ${{ !inputs.dry_run && '--push' || '' }}
+            ${{ env.COMMENT_ID != '' && format('--comment-id {0}', env.COMMENT_ID) || '' }}
+            --exit-file ${{ runner.temp }}/drknock-fix-exit.json
+          claude_args: >-
+            --model ${{ inputs.model }}
+            --permission-mode dontAsk
+            --add-dir ${{ runner.temp }}
+
+      - name: Add fix cost
+        if: always() && steps.address.outputs.execution_file != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          EXECUTION_FILE: ${{ steps.address.outputs.execution_file }}
+          DRY_RUN: ${{ inputs.dry_run && 'true' || '' }}
+        run: ruby "$PLUGIN/address-comments/scripts/pr_threads.rb" cost --pr "$PR_NUMBER" --execution-file "$EXECUTION_FILE" ${DRY_RUN:+--dry-run}
+
+      - name: Check the result
+        if: always() && steps.pr.outputs.fork == 'false'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          EXIT_FILE: ${{ runner.temp }}/drknock-fix-exit.json
+          DRY_RUN: ${{ inputs.dry_run && 'true' || '' }}
+        run: ruby "$PLUGIN/review-fix/scripts/post_review.rb" check-exit --file "$EXIT_FILE" --pr "$PR_NUMBER" --name "DrKnock fix" ${DRY_RUN:+--dry-run}
+
+      - name: Remove the drknock-fix label
+        if: always() && github.event.action == 'labeled' && github.event.label.name == 'drknock-fix'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels/drknock-fix"

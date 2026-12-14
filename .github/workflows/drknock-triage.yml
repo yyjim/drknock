@@ -1,0 +1,163 @@
+name: DrKnock Triage
+
+on:
+  workflow_call:
+    inputs:
+      model:
+        description: "Model of the session that runs the skill. The pr-triage-judge agent sets its own model."
+        type: string
+        default: claude-sonnet-5-5
+      dry_run:
+        description: "Write the triage to the job summary only. Set no label, and create no check run or PR comment."
+        type: boolean
+        default: true
+      debug_full_output:
+        description: "Show the full Claude transcript in the job log. It can include diff content, so use it only in test repos."
+        type: boolean
+        default: false
+      exclude_labels:
+        description: 'JSON array of PR labels that skip the triage, for example ["umbrella"].'
+        type: string
+        default: "[]"
+      exclude_authors:
+        description: 'JSON array of PR author logins that skip the triage, for example ["renovate[bot]"].'
+        type: string
+        default: "[]"
+      allowed_bots:
+        description: 'Comma-separated bot names that may start a run, for example "dependabot". Use "*" for all bots. Empty blocks all bots.'
+        type: string
+        default: ""
+      drknock_ref:
+        description: "Branch, tag, or SHA of yyjim/drknock that provides the plugin."
+        type: string
+        default: main
+      runs_on:
+        description: 'Runner labels as JSON, for example "ubuntu-latest" or ["self-hosted", "macOS"].'
+        type: string
+        default: '"ubuntu-latest"'
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        description: "A Claude subscription token from `claude setup-token`. Set this or ANTHROPIC_API_KEY."
+        required: false
+      ANTHROPIC_API_KEY:
+        description: "An Anthropic API key. Set this or CLAUDE_CODE_OAUTH_TOKEN."
+        required: false
+      DRKNOCK_APP_CLIENT_ID:
+        description: "Optional. The client ID of a GitHub App. With the App, the labels, the check run, and the triage comment come from the App."
+        required: false
+      DRKNOCK_APP_PRIVATE_KEY:
+        description: "Optional. The private key of the GitHub App."
+        required: false
+
+jobs:
+  triage:
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.action != 'labeled' && github.event.action != 'review_requested' &&
+       github.event.pull_request.draft == false &&
+       !contains(fromJSON(inputs.exclude_authors), github.event.pull_request.user.login)) ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request != null &&
+       startsWith(github.event.comment.body, '/drknock triage') &&
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 15
+    concurrency:
+      group: drknock-triage-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: true
+    env:
+      PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+      COMMENT_ID: ${{ github.event.comment.id }}
+      HAS_APP: ${{ secrets.DRKNOCK_APP_CLIENT_ID != '' }}
+      PLUGIN: .drknock/skills
+
+    steps:
+      - name: Read PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXCLUDE_LABELS: ${{ inputs.exclude_labels }}
+        run: |
+          # shellcheck disable=SC2016
+          gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json headRefOid,labels --jq '
+            (env.EXCLUDE_LABELS | fromjson) as $excluded
+            | "head_sha=\(.headRefOid)\nexcluded=\(any(.labels[].name; IN($excluded[])))"' >> "$GITHUB_OUTPUT"
+          if grep -q "^excluded=true" "$GITHUB_OUTPUT"; then echo "The PR has an excluded label. The triage is skipped." >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Check the Claude credential
+        if: steps.pr.outputs.excluded != 'true'
+        env:
+          HAS_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' || secrets.ANTHROPIC_API_KEY != '' }}
+        run: |
+          if [ "$HAS_CLAUDE" != true ]; then
+            echo "::error::Set the CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY secret."
+            exit 1
+          fi
+
+      - name: Generate app token
+        id: app-token
+        if: steps.pr.outputs.excluded != 'true' && env.HAS_APP == 'true'
+        uses: actions/create-github-app-token@v3.3.0
+        with:
+          client-id: ${{ secrets.DRKNOCK_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DRKNOCK_APP_PRIVATE_KEY }}
+
+      - name: Acknowledge the comment
+        if: steps.pr.outputs.excluded != 'true' && env.COMMENT_ID != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID/reactions" -f content=eyes
+
+      # The judge searches this checkout when the diff does not answer a question.
+      - name: Checkout PR head
+        if: steps.pr.outputs.excluded != 'true'
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ steps.pr.outputs.head_sha }}
+
+      - name: Checkout DrKnock
+        id: plugin
+        if: steps.pr.outputs.excluded != 'true'
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: yyjim/drknock
+          ref: ${{ inputs.drknock_ref }}
+          path: .drknock
+
+      - name: Triage
+        id: triage
+        if: steps.pr.outputs.excluded != 'true'
+        continue-on-error: true
+        timeout-minutes: 12
+        uses: anthropics/claude-code-action@v1.0.263
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ steps.app-token.outputs.token || github.token }}
+          show_full_output: ${{ inputs.debug_full_output }}
+          allowed_bots: ${{ inputs.allowed_bots }}
+          plugin_marketplaces: ./.drknock
+          plugins: drknock@drknock
+          prompt: >-
+            /drknock:pr-triage ${{ env.PR_NUMBER }} --repo ${{ github.repository }} --out ${{ runner.temp }}/pr-triage
+          claude_args: >-
+            --model ${{ inputs.model }}
+            --permission-mode dontAsk
+            --allowedTools "Bash,Read,Write,Agent"
+            --add-dir ${{ runner.temp }}
+
+      # Without an App, the labels, the check run, and the comment use GITHUB_TOKEN. The
+      # caller must then grant the issues, pull-requests, and checks write permissions.
+      - name: Publish
+        if: ${{ !cancelled() && steps.plugin.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          args=(--result "$RUNNER_TEMP/pr-triage/result.json" --pr "$PR_NUMBER" --head-sha "$HEAD_SHA")
+          if [ -n "$APP_SLUG" ]; then args+=(--author "${APP_SLUG}[bot]"); fi
+          if [ "$DRY_RUN" = true ]; then args+=(--dry-run); fi
+          ruby "$PLUGIN/pr-triage/scripts/triage.rb" publish "${args[@]}"

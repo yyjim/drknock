@@ -1,0 +1,188 @@
+name: DrKnock Review
+
+on:
+  workflow_call:
+    inputs:
+      model:
+        description: "The Claude model that reviews the PR."
+        type: string
+        default: claude-sonnet-5-5
+      review_on_open:
+        description: "Review each PR when it opens or becomes ready for review. If false, only a label, a comment, or a review request starts a review."
+        type: boolean
+        default: false
+      review_team:
+        description: "The slug of an organization team. A review request to this team starts a review. Only organization repos have teams."
+        type: string
+        default: drknock
+      dry_run:
+        description: "Write the review to the job summary and post nothing on the PR."
+        type: boolean
+        default: false
+      debug_full_output:
+        description: "Show the full Claude transcript in the job log. It can include diff content, so use it only in test repos."
+        type: boolean
+        default: false
+      exclude_labels:
+        description: 'JSON array of PR labels that skip the review, for example ["umbrella"].'
+        type: string
+        default: "[]"
+      exclude_authors:
+        description: 'JSON array of PR author logins that skip the review, for example ["renovate[bot]"].'
+        type: string
+        default: "[]"
+      allowed_bots:
+        description: 'Comma-separated bot names that may start a run, for example "dependabot". Use "*" for all bots. Empty blocks all bots.'
+        type: string
+        default: ""
+      drknock_ref:
+        description: "Branch, tag, or SHA of yyjim/drknock that provides the plugin."
+        type: string
+        default: main
+      runs_on:
+        description: 'Runner labels as JSON, for example "ubuntu-latest" or ["self-hosted", "macOS"].'
+        type: string
+        default: '"ubuntu-latest"'
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        description: "A Claude subscription token from `claude setup-token`. Set this or ANTHROPIC_API_KEY."
+        required: false
+      ANTHROPIC_API_KEY:
+        description: "An Anthropic API key. Set this or CLAUDE_CODE_OAUTH_TOKEN."
+        required: false
+      DRKNOCK_APP_CLIENT_ID:
+        description: "Optional. The client ID of a GitHub App. With the App, DrKnock posts as the App. Without it, DrKnock posts as github-actions[bot]."
+        required: false
+      DRKNOCK_APP_PRIVATE_KEY:
+        description: "Optional. The private key of the GitHub App."
+        required: false
+
+jobs:
+  review:
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.draft == false && (
+         (inputs.review_on_open && (github.event.action == 'opened' || github.event.action == 'ready_for_review')) ||
+         (github.event.action == 'labeled' && github.event.label.name == 'drknock-review') ||
+         (github.event.action == 'review_requested' && github.event.requested_team.slug == inputs.review_team)
+       )) ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request != null &&
+       startsWith(github.event.comment.body, '/drknock review') &&
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 30
+    concurrency:
+      group: drknock-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: true
+    env:
+      PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+      AUTHOR_EXCLUDED: ${{ contains(fromJSON(inputs.exclude_authors), github.event.pull_request.user.login || github.event.issue.user.login) }}
+      COMMENT_ID: ${{ github.event.comment.id }}
+      HAS_APP: ${{ secrets.DRKNOCK_APP_CLIENT_ID != '' }}
+      PLUGIN: .drknock/skills
+
+    steps:
+      - name: Check the Claude credential
+        env:
+          HAS_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' || secrets.ANTHROPIC_API_KEY != '' }}
+        run: |
+          if [ "$HAS_CLAUDE" != true ]; then
+            echo "::error::Set the CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY secret."
+            exit 1
+          fi
+
+      - name: Generate app token
+        id: app-token
+        if: env.HAS_APP == 'true'
+        uses: actions/create-github-app-token@v3.3.0
+        with:
+          client-id: ${{ secrets.DRKNOCK_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DRKNOCK_APP_PRIVATE_KEY }}
+
+      - name: Acknowledge the comment
+        if: env.COMMENT_ID != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID/reactions" -f content=eyes
+
+      - name: Acknowledge the label
+        if: github.event.action == 'labeled'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/reactions" -f content=eyes
+
+      - name: Check PR labels
+        id: labels
+        if: env.AUTHOR_EXCLUDED != 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          EXCLUDE_LABELS: ${{ inputs.exclude_labels }}
+        run: |
+          # shellcheck disable=SC2016
+          excluded=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json labels \
+            --jq '(env.EXCLUDE_LABELS | fromjson) as $excluded | any(.labels[].name; IN($excluded[]))')
+          echo "excluded=$excluded" >> "$GITHUB_OUTPUT"
+          if [ "$excluded" = true ]; then echo "The PR has an excluded label. The review is skipped." >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Checkout PR head
+        if: steps.labels.outputs.excluded == 'false'
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: refs/pull/${{ env.PR_NUMBER }}/head
+          fetch-depth: 0
+
+      - name: Checkout DrKnock
+        if: steps.labels.outputs.excluded == 'false'
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: yyjim/drknock
+          ref: ${{ inputs.drknock_ref }}
+          path: .drknock
+
+      - name: Review
+        id: review
+        if: steps.labels.outputs.excluded == 'false'
+        uses: anthropics/claude-code-action@v1.0.263
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ steps.app-token.outputs.token || github.token }}
+          show_full_output: ${{ inputs.debug_full_output }}
+          allowed_bots: ${{ inputs.allowed_bots }}
+          plugin_marketplaces: ./.drknock
+          plugins: drknock@drknock
+          prompt: >-
+            /drknock:review-fix --comment ${{ env.PR_NUMBER }} --no-codex
+            ${{ inputs.dry_run && '--dry-run' || '' }}
+            --exit-file ${{ runner.temp }}/drknock-review-exit.json
+          claude_args: >-
+            --model ${{ inputs.model }}
+            --permission-mode dontAsk
+            --add-dir ${{ runner.temp }}
+
+      - name: Add review cost
+        if: always() && steps.review.outputs.execution_file != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          EXECUTION_FILE: ${{ steps.review.outputs.execution_file }}
+          DRY_RUN: ${{ inputs.dry_run && 'true' || '' }}
+        run: ruby "$PLUGIN/review-fix/scripts/post_review.rb" cost --pr "$PR_NUMBER" --execution-file "$EXECUTION_FILE" ${DRY_RUN:+--dry-run}
+
+      - name: Check the result
+        if: always() && steps.labels.outputs.excluded == 'false'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          EXIT_FILE: ${{ runner.temp }}/drknock-review-exit.json
+          DRY_RUN: ${{ inputs.dry_run && 'true' || '' }}
+        run: ruby "$PLUGIN/review-fix/scripts/post_review.rb" check-exit --file "$EXIT_FILE" --pr "$PR_NUMBER" --name "DrKnock review" ${DRY_RUN:+--dry-run}
+
+      - name: Remove the drknock-review label
+        if: always() && github.event.action == 'labeled' && github.event.label.name == 'drknock-review'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels/drknock-review"

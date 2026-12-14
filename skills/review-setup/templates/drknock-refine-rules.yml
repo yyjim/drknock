@@ -1,0 +1,21 @@
+name: DrKnock Refine Rules
+
+on:
+  schedule:
+    - cron: "0 1 * * 1" # Weekly: Monday 01:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  refine-rules:
+    uses: yyjim/drknock/.github/workflows/drknock-refine-rules.yml@main
+    with:
+      dry_run: {{DRY_RUN}}
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      DRKNOCK_APP_CLIENT_ID: ${{ secrets.DRKNOCK_APP_CLIENT_ID }}
+      DRKNOCK_APP_PRIVATE_KEY: ${{ secrets.DRKNOCK_APP_PRIVATE_KEY }}
